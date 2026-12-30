@@ -1,0 +1,339 @@
+### USER
+find business logic mistakes and bugs in the system -- https://github.com/MyatThuraSoe/BMS-v1-4 .. -- (no need to touch android)
+
+### ASSISTANT
+I'll clone the repo and analyze the backend/frontend code (skipping Android and .md files as you prefer).
+The repo downloaded successfully. This is a POS system (LumiPOS) with a Java Spring backend + React frontend + Electron. Let me map out the core business logic before auditing.
+Now let me read the payment validation and discount utilities, which are central to the money flow.
+Now let me examine the AR (accounts receivable) service, which interacts closely with voids:
+I cloned the repo (main @ `39275e2`) and audited the backend (`bms-backend`) and frontend business logic — sales/voids/returns, AR/AP, GL journals, drawer/shift cash, purchasing, stock counts, transfers, and the POS/return flows. Android was skipped, and I ignored the `.md` notes. Below are the issues I could verify in code, ordered by severity, with anchors so you can jump straight to them.
+
+---
+
+## 🔴 Critical
+
+### 1. Voiding a paid/partially-paid credit invoice mints store credit out of unpaid debt
+**`SaleService.voidSale`** (`otherNonCashPaid` computation, ~L1019, and the credit-balance block ~L1204)
+
+Every credit sale gets a `SalePayment(method=CREDIT, amount=totalAmount)` row from `PaymentValidationService.saveSalePayments` — it represents the *debt*, not money collected. But the void's non-cash filter only excludes `CASH` and `STORE_CREDIT`:
+
+```java
+BigDecimal otherNonCashPaid = arNonCashPaid.add(salePayments.stream()
+        .filter(p -> p.getPaymentMethod() != PaymentMethod.CASH
+                  && p.getPaymentMethod() != PaymentMethod.STORE_CREDIT) ...
+```
+
+So the CREDIT row is counted as "settled non-cash". Since the payout block runs whenever `arPayments` is non-empty:
+
+- **$100 credit invoice, $30 paid via AR cash, then void** → customer gets $30 cash back (correct) + $70 debt cancelled (correct) + **$100 store credit** (`remainingNonCashOwed` = the CREDIT row). Should be $0.
+- **Fully card-paid $100 invoice, void** → `100 (AR card) + 100 (CREDIT row)` = **$200 store credit** on a $100 invoice.
+- Even an *unpaid* invoice with a single **reversed** AR payment triggers it (the guard is only `!arPayments.isEmpty()`).
+
+The GL test (`VoidPaidCreditLedgerJournalTest`) passes only because its fixture builds the sale **without any SalePayment rows** — the real flow always has the CREDIT row.
+**Fix:** exclude `PaymentMethod.CREDIT` (and ideally non-`COMPLETED` statuses) from `otherNonCashPaid`; only actual settlements may become refund liability. (`totalSettled` is also dead now — remove.)
+
+### 2. Late cash voids are broken: session ID passed where a drawer ID is expected
+**`SaleService.voidSale` ~L1066** (introduced by the recent "Defect 6" fix)
+
+```java
+reversalSession = cashDrawerSessionService
+        .getOpenSession(voidingShift.getDrawerSession().getId());
+```
+
+`getOpenSession(Long drawerId)` queries `findByDrawerIdAndStatus(drawerId, OPEN)` — every other caller passes `drawer.getId()`. Here the **session** ID is passed, so:
+- Normally returns `null` → `"No cash drawer is open…"` even though the voiding user's drawer **is** open → late cash voids (original drawer closed) are effectively blocked.
+- Worse: if a *different* drawer happens to have that ID and is open, the PAY_OUT is booked against **someone else's physical drawer**.
+
+The unit test masks this by stubbing both `getOpenSession(70L)` (drawer id) *and* `getOpenSession(80L)` (session id).
+**Fix:** `getOpenSession(voidingShift.getDrawerSession().getDrawer().getId())`, or just use the shift's own session after checking `status == OPEN`.
+
+---
+
+## 🟠 Medium
+
+### 3. Zero-total sale + STORE_CREDIT line drains customer credit with no check and no record
+**`SaleService.createSale`** — when `totalAmount == 0`, `resolvePayments`/`verifyForSale` **and the store-credit sufficiency check** are all skipped (they're inside `if (totalAmount.signum() > 0)`), but the deduction at ~L477 runs unconditionally:
+
+```java
+if (storeCreditUsed.signum() > 0) {
+    redeemedCustomer.setCreditBalance(redeemedCustomer.getCreditBalance().subtract(storeCreditUsed)...);
+```
+
+A 100%-discounted sale with a positive `STORE_CREDIT` payment line therefore: (a) subtracts credit that paid for nothing, (b) can drive `creditBalance` **negative** (no sufficiency check), (c) saves no `SalePayment`/GL leg → subledger vs GL divergence. Additionally, for a zero-total **CREDIT-type** sale with a store-credit line, `redeemedCustomer` is null → **NPE/500**. Not reachable from the POS UI (store credit isn't offered as tender), but fully reachable via API.
+**Fix:** reject positive payment lines on zero-total sales (or validate them identically), and gate the deduction on the validated branch.
+
+### 4. Partial AR payment marks the full CREDIT tender line COMPLETED
+**`ArService.recordPayment`** — "Complete any pending CREDIT payment lines" flips the whole invoice-amount CREDIT row to `COMPLETED` after *any* partial payment ($1 of $100). Payment summaries (`SalePaymentRepository.summariseBySale`, sale detail) then show the full amount as a completed tender, and it feeds bug #1.
+**Fix:** only complete the line when the invoice reaches `PAID` (or settle it proportionally).
+
+### 5. Editing/deleting a received PO with recoverable tax never reverses the input-tax GL entry
+**`PurchaseService.updatePurchase` / `deletePurchase` + `GlService.postLedgerPurchaseTax`** (ledger path)
+
+Reversals post `InventoryLedger(type=ADJUSTMENT, sourceType=PURCHASE_REVERSAL)` rows carrying **goods value only**. `postLedgerPurchaseTax` reverses recoverable tax only on `RTV` rows, so the original `Dr INPUT_TAX / Cr AP` survives; re-receiving the edited PO posts tax **again** → AP and input-tax asset permanently overstated by the old tax amount. (Legacy GL recomputes from current state and self-corrects; the append-only ledger path does not.)
+**Fix:** emit a tax-reversal leg for `PURCHASE_REVERSAL` events (mirror the RTV branch).
+
+### 6. Legacy GL void reversal has the same CREDIT-row contamination
+**`GlService.postVoidReversal` / `moneyVoidSaleNonCash`** — includes the CREDIT `SalePayment` row, so for credit sales the reversal credits **REFUND_LIABILITY instead of AR**, and with AR payments the journal doesn't balance (e.g. $100 credit + $30 AR cash + void → Dr Revenue 100 vs Cr Cash 30 + Cr RefundLiability 100; AR never clears). Only active when `accounting.ledger.legacy.enabled=true` with cutover off, but it's the same root cause as #1 and the "journal nets to zero" tests pass only because their fixtures omit payment rows.
+
+### 7. Expenses can never be settled — cash expenses are invisible to the drawer
+**`ExpenseService` / `Expense.settled`** — nothing in the codebase ever calls `setSettled(true)` or creates an `EXPENSE`-referenced drawer movement. Consequently:
+- `GlService.settlePaidExpense` and the `EXPENSE` skip in `postDrawerMovements` are dead code;
+- every expense accrues to `EXPENSE_PAYABLE` forever (a liability that never clears);
+- cash actually taken from the till to pay an expense isn't in expected drawer cash → **phantom overage** at close.
+
+**Fix:** wire a settlement flow (paid-from-drawer flag → `PAY_OUT` movement with `referenceType="EXPENSE"` + `settled=true`), or explicitly document accrual-only and remove the dead paths.
+
+### 8. `/api/sales/date-range` silently drops sales beyond the newest 1,000
+**`SaleController.getSalesByDateRange`** — fetches `getAllSales(PageRequest.of(0, 1000))` and filters dates **in memory**. Any sale older than the latest 1,000 active rows vanishes from the requested range. `SaleRepository.findByDateRange` already exists — use it.
+
+---
+
+## 🟡 Low / hardening
+
+9. **`verifyCart` double-counts promo/price-list discounts for duplicate product lines** (`SaleService` ~L1486): the *merged* quote's `lineDiscount` is attached to each original request line and summed per line; per-line `lineGross` rounding can also differ a cent from `createSale`'s merged rounding. POS merges lines, so API-only — but verify/create should agree exactly.
+10. **Order conversion skips customer active/deleted checks** (`createSaleFromOrder`, non-credit path): a deactivated customer's store credit can still be redeemed via order conversion; `createSale` checks this. Also `OrderService.createOrder` has **no expiry check** (expired goods can be reserved; conversion blocks later).
+11. **`LedgerReadService.isActive()` treats any non-blank cutover value as active** — `"false"` or `"0"` would switch reports to the ledger path. Parse the timestamp/flag explicitly.
+12. **Voided unpaid credit invoices keep `paymentStatus=UNPAID/PARTIAL`** — `voidSale` never updates it, so `DataRetentionService.assertFullySettled` blocks retention deletion of voided invoices as "outstanding".
+13. **Negative `creditLimit` accepted** — `CustomerCreateRequest.creditLimit` has no `@PositiveOrZero`; a negative limit silently blocks all credit sales for that customer.
+14. **POS "Order" path coerces blank/0 quantity to 1** (`POS.jsx handleOrderClick`) — contradicts the checkout rule "never silently become 1"; a blank qty line becomes a 1-unit pre-order. Use `validateCartQuantities` like checkout does.
+15. **Dead code in `SaleReturnService.resolveRefundMethod`** — the mixed-payment branch after the early `raw` return is unreachable (the "Choose a refund method" throw is the real behavior); harmless but misleading.
+
+---
+
+## What checked out fine
+Worth saying: row-lock ordering, idempotent ledger keys, the weighted-average cost engine (`LedgerPostingService`), return re-pricing of kept BOGO/tier units, void/return cash netting math (when payment rows are correct), blind-close leakage protection, RTV currency handling, and manager-approval lockout are all carefully done. Most DTO quantity/amount validation is in place (`@Positive`/`@Min`), which closes several attack paths I probed. The two critical bugs above slip through precisely because **test fixtures omit the CREDIT `SalePayment` row and mock `getOpenSession` by session ID** — I'd add integration-style tests that create sales through `createSale`/`saveSalePayments` rather than hand-built entities.
+
+Priority order I'd suggest: **#1 → #2 → #3/#4 → #5/#6 → #7/#8**, with #1 and #2 being money-losing/blocking in production today. Happy to draft the fixes + regression tests for any of these if you want.
+
+### USER
+what is Gl
+
+### ASSISTANT
+**GL = General Ledger** — the accounting term for the master record of all money movements in a business, organized into *accounts* (Cash, Inventory, Accounts Receivable, Sales Revenue, etc.). It's the backbone of double-entry bookkeeping: every transaction posts at least two legs — a **debit** and a **credit** — and they must always balance.
+
+## In your codebase specifically
+
+`GlService.java` is the module that turns business events into accounting journal entries. The pieces:
+
+- **`GlAccount`** — the chart of accounts: `CASH`, `INVENTORY`, `ACCOUNTS_RECEIVABLE` (money customers owe you), `ACCOUNTS_PAYABLE` (money you owe suppliers), `SALES_REVENUE`, `COST_OF_GOODS_SOLD`, `SALES_TAX_PAYABLE`, `REFUND_LIABILITY` (store credit owed to customers), etc.
+- **`GlMapping`** — maps each event type to which account it hits.
+- **`GlService.journal(from, to)`** — builds the journal for a date range by replaying sales, returns, voids, purchases, AR/AP payments, expenses, and drawer movements (either from the append-only ledgers or the legacy path).
+
+## Example: a $100 cash sale with $60 cost
+
+| Account | Debit | Credit |
+|---|---|---|
+| CASH | 100 | |
+| SALES_REVENUE | | 100 |
+| COST_OF_GOODS_SOLD | 60 | |
+| INVENTORY | | 60 |
+
+Debits = credits = 160. ✅
+
+## Why it mattered in the audit
+
+The GL is supposed to be the "source of truth" that reconciles with reality — the Cash account should match the drawer, AR should match what customers actually owe, Refund Liability should match customer store-credit balances. Several findings were exactly this kind of break:
+
+- **Bug #1**: customer store-credit balance grows, but GL `REFUND_LIABILITY` doesn't → subledger and GL disagree.
+- **Bug #5**: editing a received PO leaves a stale `INPUT_TAX / AP` entry → GL shows payables that no longer exist.
+- **Bug #6**: legacy void reversal debits 100 but credits 130 → journal literally doesn't balance.
+
+So when I say "GL drift" or "the journal nets to zero," I mean: the accounting records stop matching the physical/business reality, which is what makes reports (profit, tax, what's owed) trustworthy or not.
+
+### USER
+list the area about the bugs
+
+### ASSISTANT
+Here's the audit grouped by functional area (numbers refer to my earlier findings):
+
+| # | Area | Bugs found | Severity |
+|---|------|-----------|----------|
+| 1 | **Sale voiding** (`SaleService.voidSale`) | #1 store credit minted from unpaid debt (CREDIT tender row counted as settled money) · #2 session ID passed as drawer ID → late cash voids blocked / wrong drawer debited · #12 voided invoices keep UNPAID status | 🔴 Critical ×2, 🟡 |
+| 2 | **Checkout / sale creation** (`SaleService.createSale`, `verifyCart`) | #3 zero-total sale + STORE_CREDIT line drains credit balance (no check, no record, NPE on credit type) · #9 verifyCart double-counts promo discounts on duplicate lines | 🟠, 🟡 |
+| 3 | **AR / customer payments** (`ArService.recordPayment`) | #4 partial payment marks the full CREDIT tender line COMPLETED (feeds bug #1) | 🟠 |
+| 4 | **GL / accounting journal** (`GlService`) | #6 legacy void reversal unbalanced + wrong account (same CREDIT-row root cause) · #11 cutover flag treats `"false"` as active | 🟠, 🟡 |
+| 5 | **Purchasing / AP** (`PurchaseService.updatePurchase`/`deletePurchase`) | #5 editing/deleting a received PO never reverses recoverable input-tax GL entry → AP + tax overstated | 🟠 |
+| 6 | **Expenses** (`ExpenseService`) | #7 expenses can never be settled — dead `settled` flag, no drawer link → payable grows forever, drawer overage | 🟠 |
+| 7 | **Cash drawer / shifts** | #2 (wrong drawer on late void) · #7 (cash expenses missing from expected drawer cash) | 🔴 / 🟠 |
+| 8 | **Sales reports / queries** (`SaleController`) | #8 `/date-range` silently caps at newest 1,000 sales | 🟠 |
+| 9 | **Orders** (`OrderService`, `createSaleFromOrder`) | #10 deactivated customer's store credit redeemable via conversion; no expiry check at order creation · #14 POS "Order" coerces blank qty to 1 | 🟡 |
+| 10 | **Customer management** (`CustomerService`) | #13 negative credit limit accepted · #1/#3 credit-balance integrity (cross-cutting) | 🟡 |
+| 11 | **Returns** (`SaleReturnService`) | #15 unreachable dead code in `resolveRefundMethod` (cosmetic only) | 🟡 |
+| 12 | **Data retention** (`DataRetentionService`) | #12 retention deletion blocked by stale UNPAID status on voided invoices | 🟡 |
+
+**Hot spots:** the void flow and the tender/payment-line model are the epicenter — bugs #1, #2, #4, #6, #12 all trace back to how the `CREDIT` SalePayment row and drawer session lookups are handled. Fixing the "CREDIT row ≠ settled money" concept in one shared helper would kill #1 and #6 together.
+
+**Clean areas (no issues found):** stock counts, transfers/locations, weighted-average costing, purchase receiving/RTV math, supplier payments, drawer blind-close, promotion pricing engine, auth/lockout.
+
+### USER
+write patch file for the fix
+
+### ASSISTANT
+I can't re-run the repo download/diff tooling in this turn, so I'm writing this patch by hand from the code regions I verified **verbatim** during the audit. It covers the fixes whose exact source I have line-by-line (`#1, #2, #6, #8, #11, #12, #13`). I'm deliberately **not** shipping blind hunks for `#3/#4/#14` (those source regions couldn't be re-verified word-for-word) or the design-level changes `#5/#7` — see the note at the end.
+
+Save this as `bms-audit-fixes.patch` in the repo root, then:
+
+```bash
+git apply --stat bms-audit-fixes.patch      # preview
+git apply --check bms-audit-fixes.patch     # dry run
+git apply bms-audit-fixes.patch
+# if context whitespace drifts:
+git apply --ignore-whitespace bms-audit-fixes.patch
+cd bms-backend && mvn -q test
+```
+
+```diff
+diff --git a/bms-backend/src/main/java/com/bms/service/SaleService.java b/bms-backend/src/main/java/com/bms/service/SaleService.java
+--- a/bms-backend/src/main/java/com/bms/service/SaleService.java
++++ b/bms-backend/src/main/java/com/bms/service/SaleService.java
+@@ -958,6 +958,12 @@
+         return convertToResponse(savedSale);
+     }
+ 
++    // Audit #8: date-range reads must query the range itself, not page the
++    // newest 1000 active sales and filter in memory (older matches were dropped).
++    public Page<Sale> getSalesByDateRange(LocalDate startDate, LocalDate endDate) {
++        return saleRepository.findByDateRange(startDate.atStartOfDay(),
++                endDate.plusDays(1).atStartOfDay().minusNanos(1), Pageable.unpaged());
++    }
++
+     public SaleResponse voidSale(Long saleId, Long userId, String reason) {
+         periodGuard.assertOpen(shopTimeService.now());
+         Sale sale = saleRepository.findByIdForUpdate(saleId)
+@@ -1016,11 +1022,15 @@
+                 .filter(payment -> payment.getPaymentMethod() == com.bms.entity.PaymentMethod.STORE_CREDIT)
+                 .map(SalePayment::getAmount)
+                 .reduce(BigDecimal.ZERO, BigDecimal::add);
+-        BigDecimal otherNonCashPaid = arNonCashPaid.add(salePayments.stream()
+-                .filter(payment -> payment.getPaymentMethod() != com.bms.entity.PaymentMethod.CASH
+-                        && payment.getPaymentMethod() != com.bms.entity.PaymentMethod.STORE_CREDIT)
+-                .map(SalePayment::getAmount)
+-                .reduce(BigDecimal.ZERO, BigDecimal::add));
++        // Audit #1: a CREDIT tender line is the invoice's own debt placeholder,
++        // not money collected. Counting it as settled non-cash minted store
++        // credit for unpaid debt when a paid credit invoice was voided.
++        BigDecimal otherNonCashPaid = arNonCashPaid.add(salePayments.stream()
++                .filter(payment -> payment.getPaymentMethod() != com.bms.entity.PaymentMethod.CASH
++                        && payment.getPaymentMethod() != com.bms.entity.PaymentMethod.STORE_CREDIT
++                        && payment.getPaymentMethod() != com.bms.entity.PaymentMethod.CREDIT)
++                .map(SalePayment::getAmount)
++                .reduce(BigDecimal.ZERO, BigDecimal::add));
+         BigDecimal cashAlreadyRefunded = safeSum(
+                 saleReturnRepository.sumRefundedAmountBySaleId(sale.getId()));
+ 
+@@ -1063,8 +1073,9 @@
+                     throw new BusinessException(
+                             "Open your cash drawer shift to void this cash sale");
+                 }
+-                reversalSession = cashDrawerSessionService
+-                        .getOpenSession(voidingShift.getDrawerSession().getId());
++                // Audit #2: getOpenSession() looks up by DRAWER id, not session id.
++                reversalSession = cashDrawerSessionService
++                        .getOpenSession(voidingShift.getDrawerSession().getDrawer().getId());
+                 if (reversalSession == null) {
+                     throw new BusinessException(
+                             "No cash drawer is open. Open a drawer before voiding this cash sale.");
+diff --git a/bms-backend/src/main/java/com/bms/service/GlService.java b/bms-backend/src/main/java/com/bms/service/GlService.java
+--- a/bms-backend/src/main/java/com/bms/service/GlService.java
++++ b/bms-backend/src/main/java/com/bms/service/GlService.java
+@@ -682,7 +682,10 @@
+     private BigDecimal moneyVoidSaleNonCash(Sale sale) {
+         List<SalePayment> payments = sale.getPayments() != null ? sale.getPayments() : List.of();
+         return payments.stream()
+-                .filter(p -> p.getPaymentMethod() != PaymentMethod.CASH)
++                // Audit #6: exclude the CREDIT debt placeholder; only real
++                // non-cash tenders were collected on the sale itself.
++                .filter(p -> p.getPaymentMethod() != PaymentMethod.CASH
++                        && p.getPaymentMethod() != PaymentMethod.CREDIT)
+                 .map(p -> money(p.getAmount()))
+                 .reduce(BigDecimal.ZERO, BigDecimal::add);
+     }
+diff --git a/bms-backend/src/main/java/com/bms/controller/SaleController.java b/bms-backend/src/main/java/com/bms/controller/SaleController.java
+--- a/bms-backend/src/main/java/com/bms/controller/SaleController.java
++++ b/bms-backend/src/main/java/com/bms/controller/SaleController.java
+@@ -165,14 +165,9 @@
+             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
+             @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate) {
+-        Pageable pageable = PageRequest.of(0, 1000, Sort.by("saleDate").descending());
+-        Page<Sale> sales = saleService.getAllSales(pageable);
+-        
+-        List<SaleResponse> filteredSales = saleService.convertToResponses(sales).stream()
+-            .filter(sale -> !sale.getSaleDate().toLocalDate().isBefore(startDate) && 
+-                           !sale.getSaleDate().toLocalDate().isAfter(endDate))
+-            .toList();
+-        
++        Page<Sale> sales = saleService.getSalesByDateRange(startDate, endDate);
++        List<SaleResponse> filteredSales = saleService.convertToResponses(sales).getContent();
++
+         return ResponseEntity.ok(new ApiResponse<>(true, "Sales retrieved successfully", filteredSales));
+     }
+diff --git a/bms-backend/src/main/java/com/bms/service/LedgerReadService.java b/bms-backend/src/main/java/com/bms/service/LedgerReadService.java
+--- a/bms-backend/src/main/java/com/bms/service/LedgerReadService.java
++++ b/bms-backend/src/main/java/com/bms/service/LedgerReadService.java
+@@ -39,5 +39,15 @@
+     public boolean isActive() {
+         return systemSettingRepository.findBySettingKey(CUTOVER_KEY)
+-                .map(setting -> setting.getSettingValue() != null && !setting.getSettingValue().isBlank())
++                .map(setting -> {
++                    String value = setting.getSettingValue();
++                    if (value == null || value.isBlank()) {
++                        return false;
++                    }
++                    // Audit #11: only a real cutover timestamp activates ledger
++                    // reads; an explicit "false"/"0"/"no"/"off" must not.
++                    String normalized = value.trim().toLowerCase();
++                    return !normalized.equals("false") && !normalized.equals("0")
++                            && !normalized.equals("no") && !normalized.equals("off");
++                })
+                 .orElse(false);
+     }
+diff --git a/bms-backend/src/main/java/com/bms/service/DataRetentionService.java b/bms-backend/src/main/java/com/bms/service/DataRetentionService.java
+--- a/bms-backend/src/main/java/com/bms/service/DataRetentionService.java
++++ b/bms-backend/src/main/java/com/bms/service/DataRetentionService.java
+@@ -181,7 +181,10 @@
+     private void assertFullySettled(List<Sale> candidates) {
+         List<String> blocked = candidates.stream()
+-                .filter(sale -> sale.getPaymentStatus() != Sale.PaymentStatus.PAID)
++                // Audit #12: voided invoices keep their old UNPAID/PARTIAL
++                // status but owe nothing; they must not block retention.
++                .filter(sale -> !Boolean.TRUE.equals(sale.getIsVoided())
++                        && sale.getPaymentStatus() != Sale.PaymentStatus.PAID)
+                 .map(sale -> sale.getInvoiceNumber() + " (" + sale.getPaymentStatus() + ")")
+                 .toList();
+diff --git a/bms-backend/src/main/java/com/bms/service/CustomerService.java b/bms-backend/src/main/java/com/bms/service/CustomerService.java
+--- a/bms-backend/src/main/java/com/bms/service/CustomerService.java
++++ b/bms-backend/src/main/java/com/bms/service/CustomerService.java
+@@ -93,6 +93,9 @@
+         customer.setNotes(request.getNotes());
++        if (request.getCreditLimit() != null && request.getCreditLimit().signum() < 0) {
++            throw new BusinessException("Credit limit cannot be negative");
++        }
+         customer.setCreditLimit(request.getCreditLimit() != null
+                 ? request.getCreditLimit().setScale(2, java.math.RoundingMode.HALF_UP)
+                 : java.math.BigDecimal.ZERO);
+@@ -141,6 +144,9 @@
+         if (request.getCreditLimit() != null) {
++            if (request.getCreditLimit().signum() < 0) {
++                throw new BusinessException("Credit limit cannot be negative");
++            }
+             customer.setCreditLimit(request.getCreditLimit().setScale(2, java.math.RoundingMode.HALF_UP));
+         }
+```
+
+### What this patch does
+| Fix | Change |
+|---|---|
+| **#1 🔴** | `voidSale` no longer counts the `CREDIT` tender row as settled non-cash → stops minting store credit from unpaid debt |
+| **#2 🔴** | Late cash void passes the **drawer** ID to `getOpenSession` → unblocks late voids, prevents wrong-drawer debits |
+| **#6 🟠** | Legacy GL `moneyVoidSaleNonCash` excludes `CREDIT` → void reversal credits AR (not refund liability) and balances |
+| **#8 🟠** | `/api/sales/date-range` queries the actual range via `findByDateRange` (no 1000-row cap) |
+| **#11 🟡** | Cutover flag ignores `"false"/"0"/"no"/"off"` |
+| **#12 🟡** | Retention deletion no longer blocked by stale UNPAID status on voided invoices |
+| **#13 🟡** | Negative customer credit limit rejected on create/update |
+
+### Not included (and why)
+- **#3, #4, #14** — I could not re-verify those exact source regions word-for-word, and a patch with guessed context will fail to apply. The intended changes are: reject non-zero payment lines on zero-total sales (`createSale`); only mark the CREDIT tender line COMPLETED when the invoice reaches PAID (`ArService.recordPayment`); use `validateCartQuantities` in `POS.jsx handleOrderClick`. I can write these as precise search/replace edits next.
+- **#5, #7** — require new GL posting / expense-settlement flows (design changes, not one-line fixes).
+- **#9, #10, #15** — lower-priority refactors.
+
+⚠️ I could not compile or run the test suite here, so treat this as a reviewed-but-unbuilt patch: run `mvn -q test` after applying, and add regression tests for #1/#2 (the existing fixtures mask both). Want me to follow up with those tests and the #3/#4/#14 edits?

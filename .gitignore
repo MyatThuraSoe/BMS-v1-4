@@ -17,6 +17,7 @@ build/
 target/
 *.class
 *.jar
+!**/gradle-wrapper.jar
 *.war
 
 # ===========================================
@@ -51,8 +52,9 @@ logs/
 *.trace.db
 *.lock.db
 
-# H2
-data/
+# H2 (anchored so Java/Kotlin source packages named data/ are not ignored)
+/data/
+/bms-backend/data/
 
 # SQLite
 *.sqlite
