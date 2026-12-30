@@ -1,6 +1,7 @@
 package com.bms.service;
 
 import com.bms.dto.response.JournalEntryResponse;
+import com.bms.entity.ArPayment;
 import com.bms.entity.GlAccount;
 import com.bms.entity.GlMapping;
 import com.bms.entity.PaymentMethod;
@@ -24,8 +25,6 @@ import com.bms.repository.PurchaseRepository;
 import com.bms.repository.SaleRepository;
 import com.bms.repository.SaleReturnRepository;
 import com.bms.repository.StockMovementRepository;
-import com.bms.repository.SystemSettingRepository;
-import com.bms.entity.SystemSetting;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -41,7 +40,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
@@ -67,7 +65,6 @@ class GlServiceJournalBalanceTest {
     @Mock private CashDrawerMovementRepository cashDrawerMovementRepository;
     @Mock private LedgerReadService ledgerReadService;
     @Mock private PurchasePaymentRepository purchasePaymentRepository;
-    @Mock private SystemSettingRepository systemSettingRepository;
 
     private GlService glService;
     private final List<Sale> journalSales = new ArrayList<>();
@@ -81,10 +78,7 @@ class GlServiceJournalBalanceTest {
                 cashDrawerMovementRepository);
         ReflectionTestUtils.setField(glService, "ledgerReadService", ledgerReadService);
         ReflectionTestUtils.setField(glService, "purchasePaymentRepository", purchasePaymentRepository);
-        ReflectionTestUtils.setField(glService, "systemSettingRepository", systemSettingRepository);
         lenient().when(ledgerReadService.isActive()).thenReturn(false);
-        lenient().when(systemSettingRepository.findBySettingKey("accounting.ledger.legacy.enabled"))
-                .thenReturn(Optional.of(legacySetting()));
         lenient().when(purchasePaymentRepository.findForJournal(any(), any())).thenReturn(List.of());
 
         List<GlMapping> mappings = new ArrayList<>();
@@ -258,6 +252,32 @@ class GlServiceJournalBalanceTest {
         List<JournalEntryResponse> entries = entriesFor("INV-VOID-MIXED");
         assertMoney("60.00", descriptionCredit(entries, "Void reversal", "CASH"));
         assertMoney("40.00", descriptionCredit(entries, "Void reversal", "TENDER_CLEARING"));
+    }
+
+    @Test
+    void t6_voidReversalDoesNotTurnTheCreditDebtRowIntoRefundLiability() {
+        Sale sale = sale("INV-VOID-CREDIT-DEBT", BigDecimal.ZERO, BigDecimal.ZERO,
+                BigDecimal.ZERO, BigDecimal.ZERO);
+        sale.setSaleType(Sale.SaleType.CREDIT);
+        sale.setPaymentMethod(Sale.PaymentMethod.CREDIT);
+        addPayment(sale, PaymentMethod.CREDIT, "100.00");
+
+        ArPayment collectedCash = new ArPayment();
+        collectedCash.setInvoice(sale);
+        collectedCash.setAmount(new BigDecimal("30.00"));
+        collectedCash.setPaymentMethod(PaymentMethod.CASH);
+        collectedCash.setPaymentDate(LocalDateTime.now());
+        lenient().when(arPaymentRepository.findByInvoiceIdOrderByPaymentDateAsc(sale.getId()))
+                .thenReturn(List.of(collectedCash));
+
+        sale.setVoidedAt(LocalDateTime.now());
+        lenient().when(saleRepository.findVoidedForJournal(any(), any())).thenReturn(List.of(sale));
+
+        List<JournalEntryResponse> entries = entriesFor("INV-VOID-CREDIT-DEBT");
+        assertMoney("0.00", descriptionCredit(entries, "Void reversal", "REFUND_LIABILITY"));
+        assertMoney("70.00", descriptionCredit(entries, "Void reversal", "ACCOUNTS_RECEIVABLE"));
+        assertEquals(0, sumDebits(entries).compareTo(sumCredits(entries)),
+                "void reversal must balance: " + entries);
     }
 
     @Test
@@ -571,13 +591,6 @@ class GlServiceJournalBalanceTest {
         assertEquals(0, sumDebits(entries).compareTo(sumCredits(entries)));
         assertMoney("45.00", eventDebit(entries, "OPERATING_EXPENSE"));
         assertMoney("45.00", eventCredit(entries, "INVENTORY"));
-    }
-
-    private SystemSetting legacySetting() {
-        SystemSetting setting = new SystemSetting();
-        setting.setSettingKey("accounting.ledger.legacy.enabled");
-        setting.setSettingValue("true");
-        return setting;
     }
 
     /**

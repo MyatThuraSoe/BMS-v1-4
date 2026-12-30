@@ -46,18 +46,6 @@ public class GlService {
     private LedgerReadService ledgerReadService;
 
     @Autowired
-    private SystemSettingRepository systemSettingRepository;
-
-    private static final String LEGACY_KEY = LedgerReadService.LEGACY_ENABLED_KEY;
-
-    /** True when the legacy (pre-cutover) GL and report path is explicitly enabled. */
-    private boolean legacyEnabled() {
-        return systemSettingRepository.findBySettingKey(LEGACY_KEY)
-                .map(setting -> "true".equalsIgnoreCase(setting.getSettingValue()))
-                .orElse(false);
-    }
-
-    @Autowired
     private ProfitLedgerRepository profitLedgerRepository;
 
     @Autowired
@@ -239,15 +227,15 @@ public class GlService {
         if (ledgerReadService.isActive()) {
             postLedger(entries, accounts, startTs, endTs);
             postLedgerPurchaseTax(entries, accounts, startTs, endTs);
-        } else if (legacyEnabled()) {
+        } else {
+            // The journal must stay exportable until cutover actually happens.
+            // Cutover selects the ledger as the source; it must not turn the GL
+            // export into a 400 on shops that have not backfilled yet.
             postPurchases(entries, accounts, start, end);
             postSales(entries, accounts, startTs, endTs);
             postSaleReturns(entries, accounts, startTs, endTs);
             postExpenses(entries, accounts, start, end);
             postStockMovements(entries, accounts, startTs, endTs);
-        } else {
-            throw new BusinessException("Ledger cutover not completed: the legacy GL path is disabled. "
-                    + "Backfill history and activate ledger reads, or enable accounting.ledger.legacy.enabled.");
         }
         postArPayments(entries, accounts, startTs, endTs);
         postPurchasePayments(entries, accounts, startTs, endTs);
@@ -355,56 +343,70 @@ public class GlService {
                     && "PURCHASE".equals(row.getSourceType());
             boolean rtv = row.getEventType() == InventoryLedger.EventType.RTV
                     && "PURCHASE_RTV".equals(row.getSourceType());
-            if ((!receipt && !rtv) || row.getSourceId() == null || row.getQtyDelta() == null
+            boolean reversal = row.getEventType() == InventoryLedger.EventType.ADJUSTMENT
+                    && "PURCHASE_REVERSAL".equals(row.getSourceType());
+            if ((!receipt && !rtv && !reversal) || row.getSourceId() == null || row.getQtyDelta() == null
                     || row.getLineKey() == null) {
                 continue;
             }
+            // Purchase edits delete the original lines before the journal runs, so
+            // the reversal row carries its own tax snapshot in the line key.
+            BigDecimal embeddedTax = reversal ? parseLedgerTax(row.getLineKey()) : null;
             Purchase purchase = purchases.computeIfAbsent(row.getSourceId(),
                     id -> purchaseRepository.findById(id).orElse(null));
-            if (purchase == null || !purchase.isTaxRecoverable()) {
+            if (embeddedTax == null && (purchase == null || !purchase.isTaxRecoverable())) {
                 continue;
             }
-            BigDecimal tax = money(purchase.getTaxAmount());
+            BigDecimal tax = embeddedTax != null ? embeddedTax : money(purchase.getTaxAmount());
             if (tax.signum() == 0) {
                 continue;
             }
             Long itemId = parseLedgerItemId(row.getLineKey());
-            if (itemId == null) {
-                continue;
-            }
-            Map<Long, BigDecimal> shares = taxShares.computeIfAbsent(purchase.getId(), id -> {
-                List<LandedCostAllocator.Line> lines = new ArrayList<>();
-                for (PurchaseItem item : purchase.getItems()) {
-                    int qty = item.getQuantity() != null ? item.getQuantity() : 0;
-                    lines.add(new LandedCostAllocator.Line(item.getId(), item.getUnitCost(), qty,
-                            item.getProduct().getWeight()));
+            BigDecimal amount;
+            if (embeddedTax != null) {
+                amount = embeddedTax.setScale(2, RoundingMode.HALF_UP);
+            } else {
+                if (itemId == null) {
+                    continue;
                 }
-                return LandedCostAllocator.allocateByValue(lines, tax);
-            });
-            PurchaseItem item = purchase.getItems().stream()
-                    .filter(candidate -> itemId.equals(candidate.getId()))
-                    .findFirst().orElse(null);
-            int ordered = item != null && item.getQuantity() != null ? item.getQuantity() : 0;
-            if (ordered <= 0) {
-                continue;
+                Map<Long, BigDecimal> shares = taxShares.computeIfAbsent(purchase.getId(), id -> {
+                    List<LandedCostAllocator.Line> lines = new ArrayList<>();
+                    for (PurchaseItem item : purchase.getItems()) {
+                        int qty = item.getQuantity() != null ? item.getQuantity() : 0;
+                        lines.add(new LandedCostAllocator.Line(item.getId(), item.getUnitCost(), qty,
+                                item.getProduct().getWeight()));
+                    }
+                    return LandedCostAllocator.allocateByValue(lines, tax);
+                });
+                PurchaseItem item = purchase.getItems().stream()
+                        .filter(candidate -> itemId.equals(candidate.getId()))
+                        .findFirst().orElse(null);
+                int ordered = item != null && item.getQuantity() != null ? item.getQuantity() : 0;
+                if (ordered <= 0) {
+                    continue;
+                }
+                BigDecimal share = shares.getOrDefault(itemId, BigDecimal.ZERO);
+                BigDecimal fx = purchase.getExchangeRate() != null ? purchase.getExchangeRate() : BigDecimal.ONE;
+                amount = share.divide(BigDecimal.valueOf(ordered), 6, RoundingMode.HALF_UP)
+                        .multiply(BigDecimal.valueOf(Math.abs(row.getQtyDelta())))
+                        .multiply(fx).setScale(2, RoundingMode.HALF_UP);
             }
-            BigDecimal share = shares.getOrDefault(itemId, BigDecimal.ZERO);
-            BigDecimal fx = purchase.getExchangeRate() != null ? purchase.getExchangeRate() : BigDecimal.ONE;
-            BigDecimal amount = share.divide(BigDecimal.valueOf(ordered), 6, RoundingMode.HALF_UP)
-                    .multiply(BigDecimal.valueOf(Math.abs(row.getQtyDelta())))
-                    .multiply(fx).setScale(2, RoundingMode.HALF_UP);
             if (amount.signum() == 0) {
                 continue;
             }
             LocalDate date = row.getOccurredAt().toLocalDate();
-            String reference = purchase.getPurchaseNumber() + "-tax-" + itemId;
+            String reference = purchase != null && itemId != null
+                    ? purchase.getPurchaseNumber() + "-tax-" + itemId
+                    : row.getSourceType() + "-" + row.getSourceId() + "-tax";
             if (receipt) {
                 addPair(entries, accounts, date, reference,
                         "Recoverable input tax on purchase " + purchase.getPurchaseNumber(),
                         GlMapping.EventType.INPUT_TAX, GlMapping.EventType.ACCOUNTS_PAYABLE, amount);
             } else {
+                String event = rtv ? "return to vendor " : "reversal of ";
+                String number = purchase != null ? purchase.getPurchaseNumber() : String.valueOf(row.getSourceId());
                 addPair(entries, accounts, date, reference,
-                        "Recoverable input tax reversed on return to vendor " + purchase.getPurchaseNumber(),
+                        "Recoverable input tax reversed on " + event + number,
                         GlMapping.EventType.ACCOUNTS_PAYABLE, GlMapping.EventType.INPUT_TAX, amount);
             }
         }
@@ -414,6 +416,19 @@ public class GlService {
         int colon = lineKey.indexOf(':');
         try {
             return Long.valueOf(colon > 0 ? lineKey.substring(0, colon) : lineKey);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    /** Reversal rows append the tax snapshot as {@code itemId:qty:tax}. */
+    private static BigDecimal parseLedgerTax(String lineKey) {
+        String[] parts = lineKey.split(":", -1);
+        if (parts.length < 3) {
+            return null;
+        }
+        try {
+            return new BigDecimal(parts[2]);
         } catch (NumberFormatException ex) {
             return null;
         }
@@ -588,7 +603,9 @@ public class GlService {
         BigDecimal arCashPaid = moneyVoidArCash(sale);
         BigDecimal arNonCashPaid = moneyVoidArNonCash(sale);
         BigDecimal storeCreditPaid = moneyVoidStoreCredit(sale);
-        BigDecimal saleNonCashPaid = moneyVoidSaleNonCash(sale).subtract(storeCreditPaid).max(BigDecimal.ZERO);
+        // Store credit is handled separately; the debt CREDIT row is not a
+        // collected tender at all (see SettledTenderUtils).
+        BigDecimal saleNonCashPaid = moneyVoidSaleNonCash(sale);
         BigDecimal cashAlreadyRefunded = safeSumVoid(sale);
 
         BigDecimal cashCollected = cashPaid.add(arCashPaid);
@@ -680,11 +697,10 @@ public class GlService {
     }
 
     private BigDecimal moneyVoidSaleNonCash(Sale sale) {
-        List<SalePayment> payments = sale.getPayments() != null ? sale.getPayments() : List.of();
-        return payments.stream()
-                .filter(p -> p.getPaymentMethod() != PaymentMethod.CASH)
-                .map(p -> money(p.getAmount()))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        // Audit T6-6: only real settled tenders (card, bank, etc.) belong in
+        // the non-cash refund split. CREDIT is the invoice's own debt row and
+        // STORE_CREDIT is restored separately to the refund-liability account.
+        return SettledTenderUtils.settledNonCashTender(sale.getPayments());
     }
 
     private BigDecimal moneyVoidStoreCredit(Sale sale) {

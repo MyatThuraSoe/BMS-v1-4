@@ -120,6 +120,12 @@ public class SaleService {
         return saleRepository.findNonVoidedSales(pageable);
     }
 
+    /** T6-8: query the requested range itself; filtering the newest page drops older matches. */
+    public Page<Sale> getSalesByDateRange(LocalDate startDate, LocalDate endDate) {
+        return saleRepository.findByDateRange(startDate.atStartOfDay(),
+                endDate.plusDays(1).atStartOfDay().minusNanos(1), Pageable.unpaged());
+    }
+
     public Page<Sale> getFilteredSales(String range, LocalDate startDate, LocalDate endDate, Long customerId, String invoice, Long cashierId, Boolean includeVoided, Pageable pageable) {
         LocalDate now = shopTimeService.today();
         if (range != null) {
@@ -401,6 +407,16 @@ public class SaleService {
             }
             sale.setPaymentMethod(resolveLegacyPaymentMethod(paymentLines));
         } else {
+            // Audit T6-3: a zero-total sale has nothing to settle. Positive
+            // payment lines bypassed validation here but still reached the
+            // store-credit debit below (and NPE'd on credit invoices).
+            boolean positivePaymentRequested = request.getPayments() != null
+                    && request.getPayments().stream().anyMatch(line -> line != null
+                            && line.getAmount() != null && line.getAmount().signum() > 0);
+            if (positivePaymentRequested) {
+                throw new BusinessException(
+                        "PAYMENT_INVALID: A zero-total sale cannot have a positive payment line.");
+            }
             // Zero-total sale (100% discount, zero tax): no payment is needed and
             // nothing is owed, so mark it PAID. For credit sales this prevents the
             // invoice from being stuck UNPAID forever (ArService.recordPayment
@@ -712,6 +728,9 @@ public class SaleService {
                     ? customerRepository.findByIdForUpdate(order.getCustomer().getId())
                     : customerRepository.findById(order.getCustomer().getId()))
                     .orElseThrow(() -> new ResourceNotFoundException("Customer not found: " + order.getCustomer().getId()));
+            if (!Boolean.TRUE.equals(customer.getIsActive()) || customer.getDeletedAt() != null) {
+                throw new ResourceNotFoundException("Customer not found: " + order.getCustomer().getId());
+            }
             redeemedCustomer = customer;
             sale.setCustomer(customer);
             sale.setCustomerDisplayName(buildCustomerDisplayName(customer));
@@ -1016,11 +1035,11 @@ public class SaleService {
                 .filter(payment -> payment.getPaymentMethod() == com.bms.entity.PaymentMethod.STORE_CREDIT)
                 .map(SalePayment::getAmount)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal otherNonCashPaid = arNonCashPaid.add(salePayments.stream()
-                .filter(payment -> payment.getPaymentMethod() != com.bms.entity.PaymentMethod.CASH
-                        && payment.getPaymentMethod() != com.bms.entity.PaymentMethod.STORE_CREDIT)
-                .map(SalePayment::getAmount)
-                .reduce(BigDecimal.ZERO, BigDecimal::add));
+        // Audit T6-1: the SalePayment(method=CREDIT) row is the invoice's own
+        // debt placeholder, not money the shop collected. Only settled non-cash
+        // tenders may become a refund liability when this sale is voided.
+        BigDecimal otherNonCashPaid = arNonCashPaid.add(
+                SettledTenderUtils.settledNonCashTender(salePayments));
         BigDecimal cashAlreadyRefunded = safeSum(
                 saleReturnRepository.sumRefundedAmountBySaleId(sale.getId()));
 
@@ -1030,7 +1049,6 @@ public class SaleService {
         // refund on a card sale doesn't cause the customer to receive store credit
         // for money already given back.
         BigDecimal cashCollected = cashPaid.add(arCashPaid);
-        BigDecimal totalSettled = cashCollected.add(otherNonCashPaid).add(storeCreditPaid);
         BigDecimal refundsAgainstCash = cashAlreadyRefunded.min(cashCollected);
         BigDecimal refundsAfterCash = cashAlreadyRefunded.subtract(refundsAgainstCash).max(BigDecimal.ZERO);
         BigDecimal refundsAgainstNonCash = refundsAfterCash.min(otherNonCashPaid);
@@ -1063,8 +1081,10 @@ public class SaleService {
                     throw new BusinessException(
                             "Open your cash drawer shift to void this cash sale");
                 }
-                reversalSession = cashDrawerSessionService
-                        .getOpenSession(voidingShift.getDrawerSession().getId());
+                // Audit T6-2: getOpenSession() resolves by physical drawer id,
+                // not by the drawer-session id held by the shift.
+                reversalSession = cashDrawerSessionService.getOpenSession(
+                        voidingShift.getDrawerSession().getDrawer().getId());
                 if (reversalSession == null) {
                     throw new BusinessException(
                             "No cash drawer is open. Open a drawer before voiding this cash sale.");
@@ -1387,9 +1407,12 @@ public class SaleService {
         BigDecimal promotionDiscount = BigDecimal.ZERO;
         BigDecimal priceListDiscount = BigDecimal.ZERO;
         boolean anyChanged = false;
-        // Ephemeral lines mirroring the cart so verifyCart allocates the header
-        // discount and computes tax exactly like createSale does.
+        // Ephemeral MERGED lines mirroring createSale: the header discount and
+        // tax are allocated once per product, never once per original request line.
         List<SaleItem> taxLines = new java.util.ArrayList<>();
+        Map<Long, SaleItem> mergedTaxLines = new LinkedHashMap<>();
+        Map<Long, List<Integer>> resultIndexesByProduct = new LinkedHashMap<>();
+        Map<Long, Integer> firstResultIndexByProduct = new LinkedHashMap<>();
 
         Customer pricingCustomer = request.getCustomerId() != null
                 ? customerRepository.findById(request.getCustomerId())
@@ -1410,7 +1433,6 @@ public class SaleService {
 
         // Price each merged product once on its total quantity.
         Map<Long, PricingQuote> mergedQuotes = new LinkedHashMap<>();
-        Map<Long, BigDecimal> mergedLineTotals = new LinkedHashMap<>();
         for (Map.Entry<Long, Integer> entry : mergedQtyByProduct.entrySet()) {
             Product product = productRepository.findById(entry.getKey())
                     .orElseThrow(() -> new ResourceNotFoundException("Product not found: " + entry.getKey()));
@@ -1419,7 +1441,21 @@ public class SaleService {
             PricingQuote quote = promotionService.calculateBestPrice(
                     product, mergedQty, pricingCustomer, pricingMoment, activePromotions);
             mergedQuotes.put(product.getId(), quote);
-            mergedLineTotals.put(product.getId(), lineGross(quote.getUnitPrice(), mergedQty));
+            BigDecimal mergedTotal = lineGross(quote.getUnitPrice(), mergedQty);
+
+            SaleItem mergedLine = new SaleItem();
+            mergedLine.setProduct(product);
+            mergedLine.setQuantity(mergedQty);
+            mergedLine.setTotalPrice(mergedTotal);
+            mergedLine.setCostPriceAtSale(resolveCostPriceAtSale(product));
+            mergedTaxLines.put(product.getId(), mergedLine);
+            taxLines.add(mergedLine);
+            subtotal = subtotal.add(mergedTotal);
+            if ("PROMOTION".equals(quote.getSource())) {
+                promotionDiscount = promotionDiscount.add(nvl(quote.getLineDiscount()));
+            } else if ("PRICE_LIST".equals(quote.getSource())) {
+                priceListDiscount = priceListDiscount.add(nvl(quote.getLineDiscount()));
+            }
 
             if (Boolean.TRUE.equals(product.getHasExpiry()) && product.getExpiryDate() != null
                     && product.getExpiryDate().isBefore(shopTimeService.today())) {
@@ -1427,14 +1463,13 @@ public class SaleService {
             }
         }
 
-        // Build per-line results using merged pricing.
+        // Build one response row per original request line, but split the merged
+        // line's total and discount across those rows so neither is counted twice.
         for (CartVerifyRequest.CartVerifyItem itemRequest : request.getItems()) {
             Long productId = itemRequest.getProductId();
             Product product = productRepository.findById(productId)
                     .orElseThrow(() -> new ResourceNotFoundException("Product not found: " + productId));
             PricingQuote quote = mergedQuotes.get(productId);
-            BigDecimal mergedTotal = mergedLineTotals.get(productId);
-            int mergedQty = mergedQtyByProduct.get(productId);
 
             CartVerifyResponse.CartVerifyItemResult result = new CartVerifyResponse.CartVerifyItemResult();
             result.setProductId(product.getId());
@@ -1442,7 +1477,6 @@ public class SaleService {
             result.setQuantity(itemRequest.getQuantity());
             result.setUnitPrice(quote.getUnitPrice());
             result.setOriginalUnitPrice(quote.getOriginalUnitPrice());
-            result.setLineDiscount(quote.getLineDiscount());
             result.setPromotionId(quote.getPromotionId());
             result.setPromotionName(quote.getPromotionName());
             result.setPricingSource(quote.getSource());
@@ -1473,23 +1507,25 @@ public class SaleService {
                 messages.add(String.format("%s: %s applied", product.getName(), quote.getPromotionName()));
             }
 
-            // Line total for the requested quantity at the merged unit price.
-            BigDecimal lineTotal = lineGross(quote.getUnitPrice(), itemRequest.getQuantity());
-            result.setLineTotal(lineTotal);
-            subtotal = subtotal.add(lineTotal);
-            SaleItem taxLine = new SaleItem();
-            taxLine.setQuantity(itemRequest.getQuantity());
-            taxLine.setTotalPrice(lineTotal);
-            taxLine.setProduct(product);
-            taxLine.setCostPriceAtSale(product.getCostPrice());
-            taxLines.add(taxLine);
-            if ("PROMOTION".equals(quote.getSource())) {
-                promotionDiscount = promotionDiscount.add(quote.getLineDiscount());
-            } else if ("PRICE_LIST".equals(quote.getSource())) {
-                priceListDiscount = priceListDiscount.add(quote.getLineDiscount());
-            }
-
+            resultIndexesByProduct.computeIfAbsent(productId, key -> new ArrayList<>()).add(results.size());
             results.add(result);
+        }
+
+        for (Map.Entry<Long, List<Integer>> entry : resultIndexesByProduct.entrySet()) {
+            List<Integer> indexes = entry.getValue();
+            List<Integer> quantities = indexes.stream()
+                    .map(index -> request.getItems().get(index).getQuantity())
+                    .toList();
+            List<BigDecimal> totals = allocateByQuantity(
+                    mergedTaxLines.get(entry.getKey()).getTotalPrice(), quantities);
+            List<BigDecimal> discounts = allocateByQuantity(
+                    nvl(mergedQuotes.get(entry.getKey()).getLineDiscount()), quantities);
+            firstResultIndexByProduct.put(entry.getKey(), indexes.get(0));
+            for (int i = 0; i < indexes.size(); i++) {
+                CartVerifyResponse.CartVerifyItemResult result = results.get(indexes.get(i));
+                result.setLineTotal(totals.get(i));
+                result.setLineDiscount(discounts.get(i));
+            }
         }
 
         response.setItems(results);
@@ -1516,7 +1552,10 @@ public class SaleService {
                     java.math.RoundingMode.HALF_UP);
             BigDecimal cost = line.getCostPriceAtSale();
             boolean belowCost = cost != null && netUnit.compareTo(cost) < 0;
-            results.get(i).setBelowCost(belowCost);
+            Integer resultIndex = firstResultIndexByProduct.get(line.getProduct().getId());
+            if (resultIndex != null) {
+                results.get(resultIndex).setBelowCost(belowCost);
+            }
             if (belowCost) {
                 messages.add(String.format("%s is priced below cost after discount (net %s, cost %s)",
                         line.getProduct().getName(), netUnit.setScale(2, java.math.RoundingMode.HALF_UP), cost));
@@ -1532,6 +1571,25 @@ public class SaleService {
     private BigDecimal lineGross(BigDecimal unitPrice, int quantity) {
         return unitPrice.multiply(BigDecimal.valueOf(quantity))
                 .setScale(2, java.math.RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal nvl(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    /** Split one merged line amount across the original request lines without losing cents. */
+    private static List<BigDecimal> allocateByQuantity(BigDecimal total, List<Integer> quantities) {
+        int totalQuantity = quantities.stream().mapToInt(Integer::intValue).sum();
+        List<BigDecimal> shares = new ArrayList<>();
+        BigDecimal allocated = BigDecimal.ZERO;
+        for (int i = 0; i < quantities.size() - 1; i++) {
+            BigDecimal share = total.multiply(BigDecimal.valueOf(quantities.get(i)))
+                    .divide(BigDecimal.valueOf(totalQuantity), 2, RoundingMode.HALF_UP);
+            shares.add(share);
+            allocated = allocated.add(share);
+        }
+        shares.add(total.subtract(allocated));
+        return shares;
     }
 
     /**
